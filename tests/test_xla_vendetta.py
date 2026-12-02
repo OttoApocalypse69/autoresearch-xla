@@ -165,9 +165,9 @@ o_sh = build_tree_shardings(o0, mesh, use_fsdp=True)
 # Verify vendetta FSDP sharding rules!
 assert p_sh["wte"].spec == P(None, "fsdp"), p_sh["wte"].spec
 assert p_sh["value_embeds"].spec == P(None, None, "fsdp"), p_sh["value_embeds"].spec
-assert p_sh["blocks"]["w_qkv"].spec == P(None, "fsdp", None), p_sh["blocks"]["w_qkv"].spec
-assert p_sh["blocks"]["w_gate_up"].spec == P(None, "fsdp", None), p_sh["blocks"]["w_gate_up"].spec
-assert p_sh["blocks"]["mlp_down"].spec == P(None, "fsdp", None), p_sh["blocks"]["mlp_down"].spec
+assert p_sh["blocks"]["w_qkv"].spec == P(None, None, "fsdp"), p_sh["blocks"]["w_qkv"].spec
+assert p_sh["blocks"]["w_gate_up"].spec == P(None, None, "fsdp"), p_sh["blocks"]["w_gate_up"].spec
+assert p_sh["blocks"]["mlp_down"].spec == P(None, None, "fsdp"), p_sh["blocks"]["mlp_down"].spec
 assert p_sh["canon_a"].spec == P(), p_sh["canon_a"].spec
 assert p_sh["canon_c"].spec == P(), p_sh["canon_c"].spec
 assert p_sh["blocks"]["ve_gate"].spec == P(), p_sh["blocks"]["ve_gate"].spec
@@ -185,9 +185,9 @@ y = jax.device_put(rng.integers(0, 256, size=(16, 32), dtype=np.int32), b_sh)
 
 def run_step(p, o, spec, tcfg, strip_fused_q):
     p_bf16 = jax.tree_util.tree_map(lambda a: a.astype(jnp.bfloat16), p)
-    qc = prequantize_model_weights(p_bf16, "int8-all", tie_embeddings=False)
+    qc = prequantize_model_weights(p_bf16, "int8-all", tie_embeddings=False, mesh=mesh)
     if strip_fused_q and "w_qkv_ag" in qc["blocks"]:
-        qc = {{"blocks": {{k: v for k, v in qc["blocks"].items() if k != "w_qkv_ag"}}, "lm_head_bwd": qc["lm_head_bwd"]}}
+        qc = {{"blocks": {{k: v for k, v in qc["blocks"].items() if k != "w_qkv_ag"}}}}
     def lfn(pin):
         tot, ce, zl = forward_scalar_loss_and_z(pin, x, y, cos, sin, spec, jnp.bfloat16, jnp.float32(1.0), mesh=mesh, q_cache=qc)
         return tot, (ce, zl)
@@ -297,3 +297,94 @@ def test_training_watchdog_and_cdb_alias():
     assert wd_gn.is_degraded
 
 
+def test_wsd_stability_bf16_lm_head_and_bounded_scalars(tmp_path):
+    """
+    Verify permanent WSD-stable training fixes:
+      1. `prequantize_model_weights(..., 'int8-all')` omits `lm_head_bwd` so lm_head CutCE backward
+         always uses unbiased BF16->FP32 (preventing 30,000:1 softmax INT8 bias & z_loss collapse).
+      2. Tiny architectural scalar AdamW states stay float32 even with `opt_dtype='bfloat16'`, and
+         100% cleanly reload from legacy bfloat16 checkpoints via `unflatten_into_template`.
+      3. Dedicated `ve_lr` + decoupled AdamW weight decay + scalar bounds keep `value_embeds`,
+         `x0_lambdas`, `v0_lambdas`, `qk_gain`, and `z` calm over sustained training steps.
+      4. `_compute_weight_health` reports finite telemetry for all key tensors.
+    """
+    import jax
+    import jax.numpy as jnp
+    from scale.checkpoint import unflatten_into_template
+    from scale.config import TrainConfig, get_model_preset
+    from scale.model import forward_scalar_loss_and_z, init_params, precompute_rotary_embeddings
+    from scale.optimizer import EXTRA_SCALAR_KEYS, init_opt_state, optimizer_step
+    from scale.pretrain import _compute_weight_health, _format_weight_health
+    from scale.quant import prequantize_model_weights
+
+    base = get_model_preset("1b-ve").to_dict()
+    base.update(dict(
+        sequence_len=32, vocab_size=512, n_layer=4, n_embd=64, n_head=2, n_kv_head=1,
+        mlp_hidden=128, loss_chunk_size=32, attn_impl="xla", remat_policy="none",
+        matmul_quant="int8-all",
+    ))
+    spec = get_model_preset("1b-ve", arch_overrides=base)
+    tcfg = TrainConfig(
+        param_dtype="bfloat16", opt_dtype="bfloat16",
+        matrix_lr=0.015, embedding_lr=0.25, ve_lr=0.03, unembedding_lr=0.003,
+        scalar_lr=0.02, weight_decay=0.1, embed_weight_decay=0.01, ve_weight_decay=0.1,
+        scalar_weight_decay=0.1, muon_layer_sharded=False, split_muon=True,
+    )
+    params = init_params(jax.random.PRNGKey(0), spec, param_dtype=jnp.bfloat16)
+    opt_st = init_opt_state(params, opt_dtype=jnp.bfloat16, split_muon=True, spec=spec)
+
+    # 1. No INT8 lm_head_bwd in prequant cache by default!
+    qc = prequantize_model_weights(params, "int8-all", tie_embeddings=False)
+    assert qc is not None and "lm_head_bwd" not in qc
+
+    # 2. Scalar AdamW states stay float32 even when opt_dtype=bfloat16; big embeddings stay bfloat16
+    assert opt_st["wte"]["m"].dtype == jnp.bfloat16
+    assert opt_st["resid_lambdas"]["m"].dtype == jnp.float32
+    assert opt_st["x0_lambdas"]["v"].dtype == jnp.float32
+    for k in EXTRA_SCALAR_KEYS:
+        if k in opt_st:
+            assert opt_st[k]["m"].dtype == jnp.float32
+            assert opt_st[k]["v"].dtype == jnp.float32
+
+    # Legacy bfloat16 checkpoint reload into float32 scalar opt_state template works seamlessly!
+    legacy_flat = {}
+    def _flat(d, pfx=""):
+        for k, v in d.items():
+            key = f"{pfx}/{k}" if pfx else k
+            if isinstance(v, dict):
+                _flat(v, key)
+            else:
+                legacy_flat[key] = np.asarray(v.astype(jnp.bfloat16) if v.dtype == jnp.float32 else v)
+    _flat(opt_st)
+    reloaded_opt = unflatten_into_template(legacy_flat, opt_st)
+    assert reloaded_opt["qk_gain"]["m"].dtype == jnp.float32
+
+    # 3. 30-step stability check with Zipfian targets: bounded VE, bounded scalars, finite health!
+    cos, sin = precompute_rotary_embeddings(32, spec.head_dim, base=spec.rope_base)
+    ranks = np.arange(1, 513, dtype=np.float64)
+    zp = ranks ** (-1.15)
+    zp /= zp.sum()
+    rng = np.random.default_rng(7)
+    toks = jnp.asarray(rng.choice(512, size=(4, 33), p=zp).astype(np.int32))
+    x, y = toks[:, :-1], toks[:, 1:]
+
+    @jax.jit
+    def step_fn(p, st):
+        q = prequantize_model_weights(p, "int8-all", tie_embeddings=False)
+        def lfn(pin):
+            tot, ce, z = forward_scalar_loss_and_z(pin, x, y, cos, sin, spec, jnp.bfloat16, jnp.float32(1.0), q_cache=q)
+            return tot, (ce, z)
+        (_, (ce, z)), g = jax.value_and_grad(lfn, has_aux=True)(p)
+        p2, st2, gn = optimizer_step(p, g, st, jnp.float32(1.0), jnp.float32(0.95), jnp.float32(0.1), spec, tcfg, jnp.float32)
+        return p2, st2, ce, z, gn
+
+    ces = []
+    for _ in range(30):
+        params, opt_st, ce, z, gn = step_fn(params, opt_st)
+        ces.append(float(ce))
+    assert ces[-1] < ces[0] - 0.5, f"Loss failed to drop cleanly: {ces[0]:.3f} -> {ces[-1]:.3f}"
+    h = _compute_weight_health(params)
+    assert h["value_embeds_rms"] < 0.8, f"VE norm grew too fast: {h}"
+    assert h["x0_lambdas_max"] <= 3.0 and h["v0_lambdas_max"] <= 3.0
+    assert 0.25 <= h["qk_gain_min"] <= h["qk_gain_max"] <= 4.0
+    assert "ve=" in _format_weight_health(h) and "qkg=" in _format_weight_health(h)

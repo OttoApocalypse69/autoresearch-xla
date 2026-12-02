@@ -102,8 +102,10 @@ def init_opt_state(
     state: dict = {
         "step": jnp.array(0, dtype=jnp.int32),
         "wte": adamw_zeros(params["wte"]),
-        "resid_lambdas": adamw_zeros(params["resid_lambdas"]),
-        "x0_lambdas": adamw_zeros(params["x0_lambdas"]),
+        # Keep tiny (<1 MB total) architectural scalar AdamW states in float32 even when opt_dtype=bfloat16
+        # (100% checkpoint-compatible via unflatten_into_template dtype cast!)
+        "resid_lambdas": {"m": jnp.zeros_like(params["resid_lambdas"], dtype=jnp.float32), "v": jnp.zeros_like(params["resid_lambdas"], dtype=jnp.float32)},
+        "x0_lambdas": {"m": jnp.zeros_like(params["x0_lambdas"], dtype=jnp.float32), "v": jnp.zeros_like(params["x0_lambdas"], dtype=jnp.float32)},
         "blocks": block_states,
     }
     if "lm_head" in params:
@@ -115,7 +117,10 @@ def init_opt_state(
             state[bg] = {name: muon_zeros_for_block(name, w) for name, w in params[bg].items()}
     for k in EXTRA_SCALAR_KEYS:
         if k in params:
-            state[k] = adamw_zeros(params[k])
+            state[k] = {
+                "m": jnp.zeros_like(params[k], dtype=jnp.float32),
+                "v": jnp.zeros_like(params[k], dtype=jnp.float32),
+            }
     return state
 
 
@@ -125,7 +130,20 @@ def _cast_updated_param(p_new_f32: jax.Array, orig_dtype, sr_key: jax.Array) -> 
     return p_new_f32.astype(orig_dtype)
 
 
-def _adamw_update(p, g, st, step_f, lr, beta1, beta2, sr_key, eps=1e-10, wd=0.0):
+def _adamw_update(
+    p,
+    g,
+    st,
+    step_f,
+    lr,
+    beta1,
+    beta2,
+    sr_key,
+    eps=1e-10,
+    wd=0.0,
+    wd_target: float = 0.0,
+    clip_range: Optional[tuple[float, float]] = None,
+):
     orig_dtype = p.dtype
     opt_dtype = st["m"].dtype
     p_f = p.astype(jnp.float32)
@@ -135,7 +153,10 @@ def _adamw_update(p, g, st, step_f, lr, beta1, beta2, sr_key, eps=1e-10, wd=0.0)
     bias1 = 1.0 - (beta1**step_f)
     bias2 = 1.0 - (beta2**step_f)
     denom = jnp.sqrt(v / bias2) + eps
-    p_new_f = p_f * (1.0 - lr * wd) - (lr / bias1) * (m / denom)
+    p_decayed = p_f - (lr * wd) * (p_f - jnp.float32(wd_target))
+    p_new_f = p_decayed - (lr / bias1) * (m / denom)
+    if clip_range is not None:
+        p_new_f = jnp.clip(p_new_f, jnp.float32(clip_range[0]), jnp.float32(clip_range[1]))
     p_new = _cast_updated_param(p_new_f, orig_dtype, sr_key)
     return p_new, {"m": m.astype(opt_dtype), "v": v.astype(opt_dtype)}
 
@@ -342,35 +363,59 @@ def optimizer_step(
     new_params: dict = {}
     new_state: dict = {"step": step_i}
 
+    # Scale AdamW weight decays smoothly alongside Muon WD during WSD decay phase
+    wd_scale = muon_wd / jnp.float32(tcfg.weight_decay) if tcfg.weight_decay > 0.0 else jnp.float32(1.0)
+    emb_wd = jnp.float32(tcfg.embed_weight_decay) * wd_scale
+    ve_wd = jnp.float32(tcfg.ve_weight_decay) * wd_scale
+    sc_wd = jnp.float32(tcfg.scalar_weight_decay) * wd_scale
+    eff_ve_lr_base = tcfg.ve_lr if tcfg.ve_lr is not None else min(tcfg.embedding_lr * 0.15, 0.04)
+
+    eff_wte_lr_base = min(tcfg.embedding_lr * 0.1, 0.04) if spec.tie_embeddings else tcfg.embedding_lr
     new_params["wte"], new_state["wte"] = _adamw_update(
         params["wte"], grads["wte"], opt_state["wte"], step_f,
-        tcfg.embedding_lr * dmodel_scale * lrm, b1, b2, next_sr_key(),
+        eff_wte_lr_base * dmodel_scale * lrm, b1, b2, next_sr_key(),
+        wd=emb_wd,
     )
     if "lm_head" in params:
         new_params["lm_head"], new_state["lm_head"] = _adamw_update(
             params["lm_head"], grads["lm_head"], opt_state["lm_head"], step_f,
             tcfg.unembedding_lr * dmodel_scale * lrm, b1, b2, next_sr_key(),
+            wd=emb_wd,
         )
     if "value_embeds" in params:
+        # value_embeds is added directly to V without RMSNorm (v += gate * ve_h) -> needs dedicated
+        # calm LR + decoupled WD so norms stay bounded across 38k+ WSD stable steps!
         new_params["value_embeds"], new_state["value_embeds"] = _adamw_update(
             params["value_embeds"], grads["value_embeds"], opt_state["value_embeds"], step_f,
-            tcfg.embedding_lr * dmodel_scale * lrm, b1, b2, next_sr_key(),
+            eff_ve_lr_base * dmodel_scale * lrm, b1, b2, next_sr_key(),
+            wd=ve_wd,
         )
 
     new_params["resid_lambdas"], new_state["resid_lambdas"] = _adamw_update(
         params["resid_lambdas"], grads["resid_lambdas"], opt_state["resid_lambdas"], step_f,
-        tcfg.scalar_lr * 0.01 * lrm, b1, b2, next_sr_key(),
+        tcfg.scalar_lr * 0.05 * lrm, b1, b2, next_sr_key(),
+        wd=sc_wd, wd_target=1.0, clip_range=(0.1, 2.5),
     )
     new_params["x0_lambdas"], new_state["x0_lambdas"] = _adamw_update(
         params["x0_lambdas"], grads["x0_lambdas"], opt_state["x0_lambdas"], step_f,
-        tcfg.scalar_lr * lrm, 0.96, 0.95, next_sr_key(),
+        tcfg.scalar_lr * lrm, b1, b2, next_sr_key(),
+        wd=sc_wd, wd_target=0.0, clip_range=(-3.0, 3.0),
     )
     for k in EXTRA_SCALAR_KEYS:
         if k in params:
-            k_lr = (tcfg.scalar_lr * 0.05 if k in GENTLE_SCALAR_KEYS else tcfg.scalar_lr) * lrm
+            if k == "qk_gain":
+                k_lr = tcfg.scalar_lr * 0.25 * lrm
+                k_target, k_clip = 1.3, (0.25, 4.0)
+            elif k in GENTLE_SCALAR_KEYS:
+                k_lr = tcfg.scalar_lr * 0.25 * lrm
+                k_target, k_clip = 0.0, (-2.0, 2.0)
+            else:
+                k_lr = tcfg.scalar_lr * lrm
+                k_target, k_clip = 0.0, (-3.0, 3.0)
             new_params[k], new_state[k] = _adamw_update(
                 params[k], grads[k], opt_state[k], step_f,
-                k_lr, 0.96, 0.95, next_sr_key(),
+                k_lr, b1, b2, next_sr_key(),
+                wd=sc_wd, wd_target=k_target, clip_range=k_clip,
             )
 
     def _update_block_dict_layer_sharded(p_dict: dict, g_dict: dict, st_dict: dict):

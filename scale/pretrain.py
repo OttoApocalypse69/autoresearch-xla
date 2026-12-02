@@ -238,6 +238,53 @@ def _append_metric(metrics_path: Path, row: dict) -> None:
         f.write(json.dumps(row) + "\n")
 
 
+@jax.jit
+def _weight_health_jit(params: dict) -> dict[str, jax.Array]:
+    """Compute scalar RMS/max norms on-device (transfers ~10 floats total, 0 GB H2D/D2H!)."""
+    out: dict[str, jax.Array] = {}
+    for k in ("wte", "value_embeds", "lm_head"):
+        if k in params:
+            a = params[k].astype(jnp.float32)
+            out[f"{k}_rms"] = jnp.sqrt(jnp.mean(a * a))
+    for k in ("resid_lambdas", "x0_lambdas", "unet_lambdas", "v0_lambdas", "canon_a", "canon_c"):
+        if k in params:
+            out[f"{k}_max"] = jnp.max(jnp.abs(params[k].astype(jnp.float32)))
+    if "qk_gain" in params:
+        qg = params["qk_gain"].astype(jnp.float32)
+        out["qk_gain_min"] = jnp.min(qg)
+        out["qk_gain_max"] = jnp.max(qg)
+    return out
+
+
+def _compute_weight_health(params: dict) -> dict[str, float]:
+    raw = _weight_health_jit(params)
+    return {k: round(float(v), 4) for k, v in raw.items()}
+
+
+def _format_weight_health(h: dict[str, float]) -> str:
+    parts = []
+    if "wte_rms" in h:
+        parts.append(f"wte={h['wte_rms']:.3f}")
+    if "value_embeds_rms" in h:
+        parts.append(f"ve={h['value_embeds_rms']:.3f}")
+    if "lm_head_rms" in h:
+        parts.append(f"lm={h['lm_head_rms']:.4f}")
+    if "resid_lambdas_max" in h:
+        parts.append(f"resid={h['resid_lambdas_max']:.2f}")
+    if "x0_lambdas_max" in h:
+        parts.append(f"x0={h['x0_lambdas_max']:.2f}")
+    if "unet_lambdas_max" in h:
+        parts.append(f"unet={h['unet_lambdas_max']:.2f}")
+    if "v0_lambdas_max" in h:
+        parts.append(f"v0={h['v0_lambdas_max']:.2f}")
+    if "qk_gain_min" in h and "qk_gain_max" in h:
+        parts.append(f"qkg=[{h['qk_gain_min']:.2f},{h['qk_gain_max']:.2f}]")
+    if "canon_a_max" in h or "canon_c_max" in h:
+        cmax = max(h.get("canon_a_max", 0.0), h.get("canon_c_max", 0.0))
+        parts.append(f"canon={cmax:.2f}")
+    return " | ".join(parts)
+
+
 def _build_train_step(
     spec: ModelSpec,
     tcfg: TrainConfig,
@@ -289,7 +336,9 @@ def _build_train_step(
 
         # Pre-quantize all linear weights ONCE per optimizer step before grad_accum scan:
         # eliminates 2*grad_accum redundant weight quantizations & halves weight HBM / FSDP AllGather!
-        q_cache = prequantize_model_weights(p_work, spec.matmul_quant, tie_embeddings=spec.tie_embeddings)
+        q_cache = prequantize_model_weights(
+            p_work, spec.matmul_quant, tie_embeddings=spec.tie_embeddings, mesh=mesh
+        )
 
         if grad_accum_steps == 1:
             (_, (mean_ce, mean_z)), g_raw = grad_fn(p_work, x_steps[0], y_steps[0], loss_scale, q_cache)
@@ -363,8 +412,8 @@ def run_benchmark(spec: ModelSpec, tcfg: TrainConfig, warmup_steps: int = 2, tim
         functools.partial(init_opt_state, opt_dtype=opt_dtype, gate_adamw=tcfg.gate_adamw, split_muon=tcfg.split_muon, spec=spec),
         abs_p,
     )
-    param_shardings = build_tree_shardings(abs_p, mesh, use_fsdp=tcfg.use_fsdp)
-    opt_shardings = build_tree_shardings(abs_o, mesh, use_fsdp=tcfg.use_fsdp)
+    param_shardings = build_tree_shardings(abs_p, mesh, use_fsdp=tcfg.use_fsdp, use_sharded_embed=spec.use_sharded_embed)
+    opt_shardings = build_tree_shardings(abs_o, mesh, use_fsdp=tcfg.use_fsdp, use_sharded_embed=spec.use_sharded_embed)
 
     params = jax.jit(init_p_fn, out_shardings=param_shardings)(key)
     opt_state = jax.jit(
@@ -520,8 +569,8 @@ def run_pretrain(spec: ModelSpec, tcfg: TrainConfig) -> dict:
         functools.partial(init_opt_state, opt_dtype=opt_dtype, gate_adamw=tcfg.gate_adamw, split_muon=tcfg.split_muon, spec=spec),
         abstract_params,
     )
-    param_shardings = build_tree_shardings(abstract_params, mesh, use_fsdp=tcfg.use_fsdp)
-    opt_shardings = build_tree_shardings(abstract_opt, mesh, use_fsdp=tcfg.use_fsdp)
+    param_shardings = build_tree_shardings(abstract_params, mesh, use_fsdp=tcfg.use_fsdp, use_sharded_embed=spec.use_sharded_embed)
+    opt_shardings = build_tree_shardings(abstract_opt, mesh, use_fsdp=tcfg.use_fsdp, use_sharded_embed=spec.use_sharded_embed)
 
     step = 0
     tokens_seen = 0
@@ -580,6 +629,8 @@ def run_pretrain(spec: ModelSpec, tcfg: TrainConfig) -> dict:
     print(f"[Scale] FSDP opt:    {o_shard_info['total_mb']:.1f} MB total -> {o_shard_info['per_device_mb']:.1f} MB/dev ({o_shard_info['sharded_leaves']} sharded leaves)")
     print(f"[Scale] Batching:    {total_batch_size:,} tok/step ({tcfg.per_device_batch} seq/dev x {hw.num_devices} dev x {grad_accum_steps} accum) | FLOPs/tok={flops_per_tok:.3e}")
     print(f"[Scale] WSD phase:   {tcfg.wsd_phase} (warmup={tcfg.warmup_steps}, decay_start={tcfg.decay_start_step}, decay_steps={tcfg.decay_steps})")
+    init_health = _compute_weight_health(params)
+    print(f"[Scale] Health @{step}: {_format_weight_health(init_health)}", flush=True)
 
     train_step = _build_train_step(
         spec, tcfg, cos, sin, compute_dtype, ns_dtype, use_loss_scale,
@@ -793,12 +844,14 @@ def run_pretrain(spec: ModelSpec, tcfg: TrainConfig) -> dict:
                 improved = val_bpb < best_val_bpb
                 if improved:
                     best_val_bpb = val_bpb
+                health = _compute_weight_health(params)
                 print(
                     f"  >>> [Eval step {step}] val_bpb={val_bpb:.6f} "
-                    f"(best={best_val_bpb:.6f}{' *NEW BEST*' if improved else ''})",
+                    f"(best={best_val_bpb:.6f}{' *NEW BEST*' if improved else ''})\n"
+                    f"  >>> [Health step {step}] {_format_weight_health(health)}",
                     flush=True,
                 )
-                _append_metric(metrics_path, {"step": step, "tokens_seen": tokens_seen, "val_bpb": round(val_bpb, 6)})
+                _append_metric(metrics_path, {"step": step, "tokens_seen": tokens_seen, "val_bpb": round(val_bpb, 6), **health})
                 gc.disable()
                 window_start = time.perf_counter()
                 window_steps = 0
@@ -964,15 +1017,20 @@ def main() -> None:
     parser.add_argument("--pallas-kernels", action="store_true", help="Opt-in custom Pallas TPU Mosaic SwiGLU+Quant kernel")
     parser.add_argument("--no-pallas-kernels", action="store_true", help="Explicitly disable custom Pallas TPU Mosaic kernels")
     parser.add_argument("--pallas-cutce", action="store_true", help="Opt-in Zero-HBM-Logits BF16 Pallas CutCE (saves ~1 GB HBM)")
+    parser.add_argument("--no-sharded-embed", action="store_true", help="Disable hidden-sharded all_to_all embedding lookup")
     parser.add_argument("--no-fsdp", action="store_true", help="Disable FSDP parameter sharding (replicate instead)")
     parser.add_argument("--phase", choices=["stable", "decay"], default="stable", help="WSD schedule phase")
     parser.add_argument("--warmup-steps", type=int, default=500)
     parser.add_argument("--decay-steps", type=int, default=4000)
     parser.add_argument("--matrix-lr", type=float, default=0.02)
-    parser.add_argument("--embedding-lr", type=float, default=0.3)
-    parser.add_argument("--unembedding-lr", type=float, default=0.004)
-    parser.add_argument("--scalar-lr", type=float, default=0.2)
+    parser.add_argument("--embedding-lr", type=float, default=0.25)
+    parser.add_argument("--ve-lr", type=float, default=None, help="Dedicated value_embeds LR (default: min(0.15*emb_lr, 0.04))")
+    parser.add_argument("--unembedding-lr", type=float, default=0.003)
+    parser.add_argument("--scalar-lr", type=float, default=0.02)
     parser.add_argument("--weight-decay", type=float, default=0.1)
+    parser.add_argument("--embed-weight-decay", type=float, default=0.01)
+    parser.add_argument("--ve-weight-decay", type=float, default=0.1)
+    parser.add_argument("--scalar-weight-decay", type=float, default=0.1)
     parser.add_argument("--muon-ns-steps", type=int, default=5)
     parser.add_argument("--gate-adamw", action="store_true", help="Update small gate tensors (ve_gate, w_attn_gate) with AdamW instead of Muon")
     parser.add_argument("--split-muon", action="store_true", default=True, help="Qwen 3.8 Split-Muon (default ON): orthogonalize Q/K/V and gate/up independently")
@@ -1026,6 +1084,8 @@ def main() -> None:
     if args.pallas_cutce:
         arch_overrides["use_pallas_cutce"] = True
         arch_overrides["use_pallas_kernels"] = True
+    if args.no_sharded_embed:
+        arch_overrides["use_sharded_embed"] = False
 
     spec = get_model_preset(args.preset, arch_overrides=arch_overrides or None)
 
@@ -1047,9 +1107,13 @@ def main() -> None:
         use_fsdp=not args.no_fsdp,
         matrix_lr=args.matrix_lr,
         embedding_lr=args.embedding_lr,
+        ve_lr=args.ve_lr,
         unembedding_lr=args.unembedding_lr,
         scalar_lr=args.scalar_lr,
         weight_decay=args.weight_decay,
+        embed_weight_decay=args.embed_weight_decay,
+        ve_weight_decay=args.ve_weight_decay,
+        scalar_weight_decay=args.scalar_weight_decay,
         muon_ns_steps=args.muon_ns_steps,
         wsd_phase=args.phase,
         warmup_steps=args.warmup_steps,

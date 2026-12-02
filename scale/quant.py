@@ -99,16 +99,25 @@ def prequantize_weight_pair(w: jax.Array, mode: str) -> Optional[tuple[jax.Array
     return None
 
 
-def prequantize_model_weights(params: dict, mode: str, tie_embeddings: bool = False) -> Optional[dict]:
+def prequantize_model_weights(
+    params: dict,
+    mode: str,
+    tie_embeddings: bool = False,
+    include_lm_head_bwd: bool = False,
+    mesh: Optional[Mesh] = None,
+) -> Optional[dict]:
     """
-    Pre-quantize all scanned block linear weights (+ lm_head bwd weight for `int8-all`)
-    ONCE before the gradient-accumulation scan so microsteps read 1-byte weights and
-    multi-chip FSDP streams 1 byte/weight instead of 2 bytes BF16.
+    Pre-quantize all scanned block linear weights ONCE before the gradient-accumulation scan
+    so microsteps read 1-byte weights and multi-chip FSDP streams 1 byte/weight instead of 2 bytes BF16.
 
-    When elementwise `w_attn_gate` is present alongside `w_qkv`, also builds a chip-local
-    virtual fused pre-quantized weight `w_qkv_ag` `(L, C, C + 2*kv + C)` so forward/backward
-    executes a SINGLE GEMM, SINGLE activation quantization, and SINGLE saved `xt_q` while
-    preserving 100% separate `w_qkv` & `w_attn_gate` checkpoint tensors!
+    Note: `lm_head` backward is intentionally kept in exact BF16->FP32 (`include_lm_head_bwd=False`)
+    even under `int8-all`, because cross-entropy `d_logits = probs - one_hot` has a 30,000:1 dynamic
+    range where INT8 zeros out >99.99% of non-target repulsion and `z_loss` gradients!
+
+    On single-device (`mesh is None or mesh.size <= 1`), builds a local virtual fused pre-quantized
+    weight `w_qkv_ag` `(L, C, C + 2*kv + C)`. On multi-chip N-axis FSDP (`mesh.size > 1`), keeps
+    `w_qkv` (384/chip) and `w_attn_gate` (256/chip) cleanly N-axis sharded to avoid cross-shard
+    concatenation and preserve true zero-padding `reduce-scatter` on `w_attn_gate`!
     """
     if mode == "none":
         return None
@@ -120,13 +129,12 @@ def prequantize_model_weights(params: dict, mode: str, tie_embeddings: bool = Fa
             q_blocks[k] = prequantize_weight_pair(blocks[k], mode)
     if "w_attn_gate" in blocks and blocks["w_attn_gate"].shape[-1] >= 128:
         q_blocks["w_attn_gate"] = prequantize_weight_pair(blocks["w_attn_gate"], mode)
-        if "w_qkv" in blocks and mode == "int8-all":
-            # Both w_qkv and w_attn_gate are sharded on axis 1 (C): concat on axis -1 is 100% chip-local!
+        if "w_qkv" in blocks and mode == "int8-all" and (mesh is None or mesh.size <= 1):
             w_qa = jnp.concatenate([blocks["w_qkv"], blocks["w_attn_gate"]], axis=-1)
             q_blocks["w_qkv_ag"] = prequantize_weight_pair(w_qa, mode)
 
     q_cache = {"blocks": q_blocks}
-    if mode == "int8-all":
+    if mode == "int8-all" and include_lm_head_bwd:
         lm_w = params["wte"].T if tie_embeddings else params["lm_head"]
         q_cache["lm_head_bwd"] = quantize_int8(lm_w, axis=-1)
     return q_cache

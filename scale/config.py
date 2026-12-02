@@ -242,10 +242,14 @@ class TrainConfig:
 
     # Optimizer (Muon for 2D/3D matrices + AdamW for embeddings/scalars)
     matrix_lr: float = 0.02           # Scaled cleanly for 1B width
-    embedding_lr: float = 0.3
-    unembedding_lr: float = 0.004
-    scalar_lr: float = 0.2
-    weight_decay: float = 0.1
+    embedding_lr: float = 0.25
+    ve_lr: Optional[float] = None     # Value-embedding LR (None -> min(0.15 * embedding_lr, 0.04); unnormalized v += gate * ve!)
+    unembedding_lr: float = 0.003
+    scalar_lr: float = 0.02           # WSD-stable LR for x0/unet/v0/smear/qk_gain/canon scalars (prevents constant-LR runaway)
+    weight_decay: float = 0.1         # Cautious Muon weight decay for 2D/3D block matrices
+    embed_weight_decay: float = 0.01  # Gentle decoupled AdamW WD on wte & lm_head (prevents 38k-step norm drift)
+    ve_weight_decay: float = 0.1      # Decoupled AdamW WD on unnormalized value_embeds (prevents 30x+ norm explosion!)
+    scalar_weight_decay: float = 0.1  # Decoupled AdamW WD pulling scalars toward neutral init (1.0 resid, 1.3 qk_gain, 0.0 skips)
     adam_beta1: float = 0.8
     adam_beta2: float = 0.95
     muon_beta2: float = 0.95

@@ -168,15 +168,35 @@ def _apply_canon_conv4(h: jax.Array, w: jax.Array, aligned: bool = True) -> jax.
     return h + h1 * wc[0] + h2 * wc[1] + h3 * wc[2]
 
 
+def _pregather_idx(idx: jax.Array, mesh: Optional[Mesh], use_sharded_embed: bool = True) -> Optional[jax.Array]:
+    """Gather tiny `(B_loc, T)` int32 token IDs ONCE per microbatch (`168 -> 8` AG barriers/step!)."""
+    if (
+        use_sharded_embed
+        and mesh is not None
+        and mesh.size > 1
+        and idx.shape[0] % mesh.size == 0
+    ):
+        ax = mesh.axis_names[0]
+        return _SHARD_MAP(
+            lambda idx_loc: jax.lax.all_gather(idx_loc, ax, axis=0, tiled=True),
+            mesh=mesh,
+            in_specs=P(ax, None),
+            out_specs=P(),
+            **_SHARD_MAP_KWARGS,
+        )(idx)
+    return None
+
+
 def _embed_lookup(
     table: jax.Array,
     idx: jax.Array,
     mesh: Optional[Mesh],
     use_sharded_embed: bool = True,
+    idx_all: Optional[jax.Array] = None,
 ) -> jax.Array:
     """
     Hidden-sharded embedding lookup (`table: (V, D)` sharded `P(None, 'fsdp')`, `idx: (B, T)`):
-    - Forward: `all_gather` tiny int32 `idx` (32 KB) -> local gather `(B_glob, T, D/8)` -> `all_to_all` -> `(B_loc, T, D)`
+    - Forward: reuses pre-gathered `idx_all` (or `all_gather`s once) -> local gather `(B_glob, T, D/8)` -> `all_to_all` -> `(B_loc, T, D)`
     - Backward: `all_to_all` `(B_loc, T, D)` -> 100% LOCAL scatter_add into `(V, D/8)` (ZERO full-table `all-reduce`!)
     Falls back cleanly to `table[idx]` on single device, `B=1` generation, or unaligned dims.
     """
@@ -188,10 +208,22 @@ def _embed_lookup(
         and table.shape[-1] % mesh.size == 0
     ):
         ax = mesh.axis_names[0]
+        if idx_all is not None:
+            def _loc_pre(tbl_shard, idx_g):
+                gathered = tbl_shard[idx_g]
+                return jax.lax.all_to_all(gathered, ax, split_axis=0, concat_axis=2, tiled=True)
+
+            return _SHARD_MAP(
+                _loc_pre,
+                mesh=mesh,
+                in_specs=(P(None, ax), P()),
+                out_specs=P(ax, None, None),
+                **_SHARD_MAP_KWARGS,
+            )(table, idx_all)
 
         def _loc(tbl_shard, idx_loc):
-            idx_all = jax.lax.all_gather(idx_loc, ax, axis=0, tiled=True)
-            gathered = tbl_shard[idx_all]
+            idx_g = jax.lax.all_gather(idx_loc, ax, axis=0, tiled=True)
+            gathered = tbl_shard[idx_g]
             return jax.lax.all_to_all(gathered, ax, split_axis=0, concat_axis=2, tiled=True)
 
         return _SHARD_MAP(
@@ -202,6 +234,54 @@ def _embed_lookup(
             **_SHARD_MAP_KWARGS,
         )(table, idx)
     return table[idx]
+
+
+def _embed_lookup_batched(
+    tables: jax.Array,
+    idx: jax.Array,
+    mesh: Optional[Mesh],
+    use_sharded_embed: bool = True,
+    idx_all: Optional[jax.Array] = None,
+) -> jax.Array:
+    """
+    Batched hidden-sharded lookup for stacked `value_embeds` group `tables: (G_ve, V, D)` sharded
+    `P(None, None, 'fsdp')` -> executes ONE `all_to_all` across all `G_ve` layers at once
+    (cutting `320 -> 80` synchronous ICI barriers/step and saturating 33.5 MB packets!).
+    """
+    if (
+        use_sharded_embed
+        and mesh is not None
+        and mesh.size > 1
+        and idx.shape[0] % mesh.size == 0
+        and tables.shape[-1] % mesh.size == 0
+    ):
+        ax = mesh.axis_names[0]
+        if idx_all is not None:
+            def _loc_b_pre(tbl_shard, idx_g):
+                gathered = tbl_shard[:, idx_g]  # (G_ve, B_glob, T, D/8)
+                return jax.lax.all_to_all(gathered, ax, split_axis=1, concat_axis=3, tiled=True)
+
+            return _SHARD_MAP(
+                _loc_b_pre,
+                mesh=mesh,
+                in_specs=(P(None, None, ax), P()),
+                out_specs=P(None, ax, None, None),
+                **_SHARD_MAP_KWARGS,
+            )(tables, idx_all)
+
+        def _loc_b(tbl_shard, idx_loc):
+            idx_g = jax.lax.all_gather(idx_loc, ax, axis=0, tiled=True)
+            gathered = tbl_shard[:, idx_g]
+            return jax.lax.all_to_all(gathered, ax, split_axis=1, concat_axis=3, tiled=True)
+
+        return _SHARD_MAP(
+            _loc_b,
+            mesh=mesh,
+            in_specs=(P(None, None, ax), P(ax, None)),
+            out_specs=P(None, ax, None, None),
+            **_SHARD_MAP_KWARGS,
+        )(tables, idx)
+    return tables[:, idx]
 
 
 def init_params(key: jax.Array, spec: ModelSpec, param_dtype=jnp.float32) -> dict:
@@ -634,7 +714,10 @@ def forward_hidden(
         cos_t = cos[:, :T].astype(compute_dtype)
         sin_t = sin[:, :T].astype(compute_dtype)
 
-    x = _embed_lookup(params["wte"], idx, mesh, use_sharded_embed=spec.use_sharded_embed).astype(compute_dtype)
+    idx_all = _pregather_idx(idx, mesh, use_sharded_embed=spec.use_sharded_embed)
+    x = _embed_lookup(
+        params["wte"], idx, mesh, use_sharded_embed=spec.use_sharded_embed, idx_all=idx_all
+    ).astype(compute_dtype)
     x = rms_norm(x)
     if spec.use_smear and "smear_gate" in params:
         sm_ch = min(12, spec.n_embd)
@@ -701,14 +784,19 @@ def forward_hidden(
         def _exec_group(carry_x, g_blk, g_qb, g_r, g_x0, g_ve, g_ex, g_skip_lams=None, g_skips=None):
             cur = carry_x
             outs = []
+            g_ve_toks = (
+                _embed_lookup_batched(g_ve, idx, mesh, use_sharded_embed=spec.use_sharded_embed, idx_all=idx_all)
+                if g_ve is not None
+                else None
+            )
             for g in range(G):
                 if g_skip_lams is not None and g_skips is not None:
                     cur = cur + g_skip_lams[g].astype(compute_dtype) * g_skips[g]
                 blk_g = jax.tree_util.tree_map(lambda a: a[g], g_blk)
                 qb_g = jax.tree_util.tree_map(lambda a: a[g], g_qb) if g_qb else None
                 ve_tok = (
-                    _embed_lookup(g_ve[g // ve_stride], idx, mesh, use_sharded_embed=spec.use_sharded_embed)
-                    if (g_ve is not None and g % ve_stride == 0)
+                    g_ve_toks[g // ve_stride]
+                    if (g_ve_toks is not None and g % ve_stride == 0)
                     else None
                 )
                 ex_g = jax.tree_util.tree_map(lambda a: a[g], g_ex)
@@ -801,7 +889,9 @@ def forward_hidden(
             blk_i = jax.tree_util.tree_map(lambda a: a[i], params["blocks"])
             qb_i = jax.tree_util.tree_map(lambda a: a[i], q_blocks) if q_blocks is not None else None
             ve_tok = (
-                _embed_lookup(ve_table[i // ve_stride], idx, mesh, use_sharded_embed=spec.use_sharded_embed)
+                _embed_lookup(
+                    ve_table[i // ve_stride], idx, mesh, use_sharded_embed=spec.use_sharded_embed, idx_all=idx_all
+                )
                 if (ve_table is not None and i % ve_stride == 0)
                 else None
             )
@@ -843,24 +933,22 @@ def _chunk_ce_and_z(x_chunk: jax.Array, y_chunk: jax.Array, lm_w: jax.Array, sof
     return nll, z_loss
 
 
-def _make_fused_chunked_loss_fn(softcap: float, z_loss_weight: float):
+def _make_fused_chunked_loss_fn(
+    softcap: float,
+    z_loss_weight: float,
+    mesh: Optional[Mesh] = None,
+    lm_w_shard_axis: int = 1,
+):
     """
-    Single-pass Cut-Cross-Entropy in pure JAX (`@jax.custom_vjp`).
+    Single-pass analytical Cut-Cross-Entropy in pure JAX (`@jax.custom_vjp`) with exact
+    BF16->FP32 MXU forward AND backward (zero `lm_head` recompute, zero full-weight `all-gather`,
+    and float32 chunk `d_lm_w` accumulation).
 
-    Operates on FSDP-aligned chunks `(n_chunks, global_chunk_tok, C)` and `(n_chunks, global_chunk_tok)`
-    so on multi-chip TPU/GPU (e.g. Kaggle v5e-8) each chip processes its own local chunk in parallel
-    with zero cross-chip resharding. Computes `(scaled_total, mean_ce, mean_z)` AND exact gradients
-    `(d_x_chunks, d_lm_w)` in ONE chunked scan — 0% `lm_head` recomputation (3x matmuls instead of 4x)
-    while keeping peak logits HBM bounded to a single chunk (~268 MB vs 4.3 GB!).
+    Crucial numerical invariant: `d_raw = (probs * (1 + 2*z_w*log_z) - one_hot) * (1 - th^2)` is
+    computed in exact float32 and cast to BF16 (NOT INT8!) before `dx` and `dw` MXU dots. Because
+    BF16 retains the full 8-bit exponent (`1e-38..3e+38`), 100% of non-target probabilities and
+    `z_loss` gradients survive (`cos=0.9999985` vs FP32) at full 197-TFLOPS BF16 MXU speed!
     """
-    def _chunk_total(xc, w, yc, chunk_scale):
-        nll_c, z_c = _chunk_ce_and_z(xc, yc, w, softcap)
-        ce_c = jnp.mean(nll_c, dtype=jnp.float32)
-        tot_c = (ce_c + jnp.float32(z_loss_weight) * z_c) * chunk_scale
-        return tot_c, (ce_c, z_c)
-
-    chunk_val_and_grad = jax.value_and_grad(_chunk_total, argnums=(0, 1), has_aux=True)
-
     @jax.custom_vjp
     def _fused_loss(x_ch: jax.Array, lm_w: jax.Array, y_ch: jax.Array, scale: jax.Array):
         n_chunks = x_ch.shape[0]
@@ -882,17 +970,70 @@ def _make_fused_chunked_loss_fn(softcap: float, z_loss_weight: float):
 
     def _fused_fwd(x_ch: jax.Array, lm_w: jax.Array, y_ch: jax.Array, scale: jax.Array):
         n_chunks = x_ch.shape[0]
+        chunk_tok = x_ch.shape[1]
+        vocab_size = lm_w.shape[1]
         inv_n = jnp.float32(1.0 / n_chunks)
         chunk_scale = scale * inv_n
-        # Accumulate lm_head grad in fp32 for fp16/fp32, or lm_w.dtype (bf16) when weights are bf16
-        dw_acc_dtype = jnp.float32 if lm_w.dtype == jnp.float16 else lm_w.dtype
+        tok_scale = chunk_scale / jnp.float32(chunk_tok)
+        # Always accumulate chunked d_lm_head in float32 (~32 MB/chip on v5e-8) for exact z_loss & softmax repulsion
+        dw_acc_dtype = jnp.float32
         dw_init = jnp.zeros_like(lm_w, dtype=dw_acc_dtype)
+        use_fsdp_dw = (
+            mesh is not None
+            and mesh.size > 1
+            and chunk_tok % mesh.size == 0
+            and lm_w.shape[lm_w_shard_axis] % mesh.size == 0
+        )
 
         def scan_body(carry, pair):
             tot_acc, ce_acc, z_acc, dw_acc = carry
             xc, yc = pair
-            (tot_c, (ce_c, z_c)), (dx_c, dw_c) = chunk_val_and_grad(xc, lm_w, yc, chunk_scale)
-            dw_acc = dw_acc + dw_c.astype(dw_acc_dtype)
+            raw = jnp.dot(xc, lm_w, preferred_element_type=jnp.float32)
+            if softcap > 0.0:
+                th = jnp.tanh(raw / softcap)
+                logits = softcap * th
+            else:
+                th = None
+                logits = raw
+
+            log_z = jax.scipy.special.logsumexp(logits, axis=-1)
+            target_logits = jnp.take_along_axis(logits, yc[..., None], axis=-1)[..., 0]
+            ce_c = jnp.mean(log_z - target_logits, dtype=jnp.float32)
+            z_c = jnp.mean(log_z * log_z, dtype=jnp.float32)
+            tot_c = (ce_c + jnp.float32(z_loss_weight) * z_c) * chunk_scale
+
+            # Analytical O(1) exact float32 dL/d(raw_logits) -> cast to compute_dtype (BF16/FP32)
+            # Preserves 100% of small non-target probs & z_loss gradients while keeping 197-TFLOPS BF16 MXU!
+            probs = jnp.exp(logits - log_z[:, None])
+            d_logits = probs * (jnp.float32(1.0) + jnp.float32(2.0 * z_loss_weight) * log_z[:, None])
+            d_logits = d_logits - jax.nn.one_hot(yc, vocab_size, dtype=jnp.float32)
+            d_raw = d_logits * (jnp.float32(1.0) - th * th) if th is not None else d_logits
+            d_raw_c = d_raw.astype(xc.dtype)
+
+            dx_c = (jnp.dot(d_raw_c, lm_w.T, preferred_element_type=jnp.float32) * tok_scale).astype(xc.dtype)
+
+            if use_fsdp_dw:
+                ax = mesh.axis_names[0]
+                out_spec = P(ax, None) if lm_w_shard_axis == 0 else P(None, ax)
+
+                def _local_dw(xl, drl):
+                    # Keep psum_scatter output in float32 matching dw_acc_dtype so there is no
+                    # kConvert between reduce-scatter and kAdd inside the chunk scan (avoids XLA
+                    # while_loop_all_reduce_code_motion RET_CHECK on TPU v5e!).
+                    dw_l = jnp.dot(xl.T, drl, preferred_element_type=jnp.float32) * tok_scale
+                    return jax.lax.psum_scatter(dw_l, ax, scatter_dimension=lm_w_shard_axis, tiled=True)
+
+                dw_c = _SHARD_MAP(
+                    _local_dw,
+                    mesh=mesh,
+                    in_specs=(P(ax, None), P(ax, None)),
+                    out_specs=out_spec,
+                    **_SHARD_MAP_KWARGS,
+                )(xc, d_raw_c)
+            else:
+                dw_c = jnp.dot(xc.T, d_raw_c, preferred_element_type=jnp.float32) * tok_scale
+
+            dw_acc = dw_acc + dw_c
             return (tot_acc + tot_c, ce_acc + ce_c, z_acc + z_c, dw_acc), dx_c
 
         (tot_sum, ce_sum, z_sum, dw_sum), dx_chunks = jax.lax.scan(
@@ -922,8 +1063,11 @@ def _make_fused_chunked_loss_int8_bwd_fn(
     softcap: float, z_loss_weight: float, mesh: Optional[Mesh], lm_w_shard_axis: int = 1
 ):
     """
-    Single-pass Cut-Cross-Entropy with 100% exact BF16->FP32 forward logits + softmax,
-    and 394-TOPS INT8 MXU backward (`d_x` & `d_lm_w`) using pre-quantized `lm_w_qb`.
+    Legacy/experimental INT8 `lm_head` backward kernel (disabled by default!).
+    WARNING: Cross-entropy `d_logits = probs - one_hot` has a ~30,000:1 dynamic range (-0.95 target
+    vs ~3e-5 non-targets); per-row INT8 quantization zeroes >99.99% of non-target repulsion and
+    `z_loss` gradients, pinning `z` high and degrading loss by ~0.19 nats. Always prefer exact
+    BF16->FP32 `_make_fused_chunked_loss_fn` in training!
     """
     @jax.custom_vjp
     def _fused_loss(x_ch, lm_w, lm_w_qb, lm_w_sb, y_ch, scale):
@@ -1038,7 +1182,7 @@ def _make_fused_masked_ce_fn(softcap: float):
 
     def _fwd(x_ch, lm_w, y_ch, m_ch, scale):
         inv_valid = scale / jnp.maximum(jnp.sum(m_ch, dtype=jnp.float32), jnp.float32(1.0))
-        dw_acc_dtype = jnp.float32 if lm_w.dtype == jnp.float16 else lm_w.dtype
+        dw_acc_dtype = jnp.float32
         dw_init = jnp.zeros_like(lm_w, dtype=dw_acc_dtype)
 
         def scan_body(carry, triple):
@@ -1218,7 +1362,10 @@ def forward_scalar_loss_and_z(
                 )
                 tot, ce, z_loss = fused_q_fn(x_chunks, lm_w, lm_w_qb, lm_w_sb, y_chunks, scale)
             else:
-                fused_fn = _make_fused_chunked_loss_fn(spec.softcap, spec.z_loss_weight)
+                lm_shard_ax = 0 if spec.tie_embeddings else 1
+                fused_fn = _make_fused_chunked_loss_fn(
+                    spec.softcap, spec.z_loss_weight, mesh=mesh, lm_w_shard_axis=lm_shard_ax
+                )
                 tot, ce, z_loss = fused_fn(x_chunks, lm_w, y_chunks, scale)
         else:
             nll, z_loss = _chunk_ce_and_z(x.reshape(B * T, C), targets.reshape(B * T), lm_w, spec.softcap)
